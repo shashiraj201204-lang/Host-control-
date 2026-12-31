@@ -15,7 +15,7 @@ connect provider credentials and implement provider-specific API operations befo
 enabling deploy/start/stop/restart in production. This app does not pretend those
 operations work without provider credentials and provider API implementation.
 """
-import os, secrets, hashlib, hmac, time
+import os, secrets, hashlib, hmac, time, json
 from datetime import datetime, timezone
 from functools import wraps
 from urllib.parse import urlparse
@@ -62,6 +62,10 @@ def init_db():
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+    try:
+        cur.execute("ALTER TABLE xirus_projects ADD COLUMN endpoints TEXT")
+    except mysql.connector.Error as e:
+        if e.errno != 1060: raise  # column pehle se hai
     conn.commit()
     cur.close()
     conn.close()
@@ -123,6 +127,8 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:14px 0}dt{col
 <div class="grid">{% for p in projects %}<article><h2>{{p.name}}</h2><div class="state {{'on' if p.online}}">{{'● Online' if p.online else '○ No recent heartbeat'}}{% if p.maintenance %}, maintenance on{% endif %}</div>
 <a href="{{p.public_url}}" target="_blank" rel="noopener">{{p.public_url}}</a>
 <dl><dt>Runtime</dt><dd>{{p.runtime}}</dd><dt>CPU</dt><dd>{{p.cpu_percent ~ '%' if p.cpu_percent is not none else 'Not measured'}}</dd><dt>RAM</dt><dd>{{p.ram_percent ~ '%' if p.ram_percent is not none else 'Not measured'}}</dd><dt>Last seen (UTC)</dt><dd>{{p.last_seen or 'Never'}}</dd><dt>Route</dt><dd>/{{p.route_token}}</dd></dl>
+<details><summary>Screen preview</summary><iframe src="{{p.public_url}}" loading="lazy" title="Preview of {{p.name}}" sandbox="allow-scripts allow-forms allow-same-origin" style="width:100%;height:420px;border:0;background:#fff;border-radius:10px"></iframe></details>
+<details><summary>Endpoints ({{p.endpoints|length}})</summary><ul>{% for e in p.endpoints %}<li>{% if '<' in e %}{{e}}{% else %}<a href="{{p.public_url.rstrip('/')}}{{e}}" target="_blank" rel="noopener">{{e}}</a>{% endif %}</li>{% endfor %}</ul></details>
 <div class="actions"><form method="post" action="/projects/{{p.project_key}}/check"><button>Ping now</button></form><form method="post" action="/projects/{{p.project_key}}/maintenance"><button>{{'Turn maintenance off' if p.maintenance else 'Turn maintenance on'}}</button></form></div></article>
 {% else %}<p class="muted">No websites yet. Add one above or connect a hostable.</p>{% endfor %}</div></main></body></html>"""
 
@@ -156,6 +162,8 @@ def dashboard():
     for p in projects:
         p["online"] = bool(p["status"] == "healthy" and p["last_seen"] and (now-p["last_seen"]).total_seconds() < config.HEARTBEAT_STALE_SECONDS)
     healthy = sum(p["online"] for p in projects)
+    for p in projects:
+        p["endpoints"] = json.loads(p["endpoints"] or "[]")
     return render_template_string(DASH_HTML, projects=projects, healthy=healthy)
 
 @app.post("/projects/add")
@@ -237,10 +245,11 @@ def heartbeat():
     conn=db();cur=conn.cursor()
     cur.execute("""UPDATE xirus_projects SET status=%s,last_seen=UTC_TIMESTAMP(),runtime=%s,
         cpu_percent=%s,ram_percent=%s,network_in=%s,network_out=%s,request_count=%s,
-        response_ms=%s,error_count=%s WHERE connector_id=%s""",
+        response_ms=%s,error_count=%s,endpoints=%s WHERE connector_id=%s""",
         ("healthy",str(data.get("runtime","unknown"))[:80],data.get("cpu_percent"),data.get("ram_percent"),
          data.get("network_in"),data.get("network_out"),data.get("request_count",0),
-         data.get("response_ms"),data.get("error_count",0),connector_id))
+         data.get("response_ms"),data.get("error_count",0),
+         json.dumps([str(x)[:200] for x in (data.get("endpoints") or [])[:100] if str(x).startswith("/")]),connector_id))
     changed=cur.rowcount
     conn.commit();cur.close();conn.close()
     if not changed:
